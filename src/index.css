@@ -1,0 +1,114 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas-bg: #000000;
+  --color-canvas-section: #0a0a0a;
+  --color-canvas-card: #141414;
+  --color-canvas-border: rgba(51, 51, 51, 0.15); /* #33333326 equivalent */
+  
+  --font-manrope: 'Manrope', sans-serif;
+  --font-inter: 'Inter', sans-serif;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-inter);
+  background-color: var(--color-canvas-bg);
+  color: #ffffff;
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, h4, .font-manrope {
+  font-family: var(--font-manrope);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+/* Glassmorphism utilities tailored to Auteur Digital rules */
+.glass-panel {
+  background: var(--color-canvas-section);
+  border: 1px solid var(--color-canvas-border);
+  border-radius: 12px;
+}
+
+.glass-floating {
+  background: rgba(31, 31, 31, 0.8); /* #1f1f1f CC opacity */
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--color-canvas-border);
+  border-radius: 16px;
+}
+
+.glass-input {
+  background: #101010;
+  border: 1px solid var(--color-canvas-border);
+  color: #8a8a8a;
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  transition: all 0.2s ease;
+  font-family: var(--font-inter);
+  font-size: 13px;
+}
+
+.glass-input:focus {
+  outline: none;
+  border-color: #333333;
+  color: #ffffff;
+}
+
+.btn-primary {
+  background: #CEABFF;
+  color: #000000;
+  border-radius: 8px;
+  padding: 0.75rem 1.5rem;
+  font-weight: 700;
+  font-family: var(--font-inter);
+  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+}
+
+.btn-primary:hover:not(:disabled) {
+  opacity: 0.9;
+  transform: translateY(-1px);
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn-primary:disabled {
+  background: #1f1f1f;
+  color: #8a8a8a;
+  cursor: not-allowed;
+}
+
+/* Custom Scrollbar for dark theme */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #000000;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1f1f1f;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #333333;
+}
+
+.scroll-fade {
+  mask-image: linear-gradient(to bottom, transparent 0%, black 32px, black calc(100% - 32px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 32px, black calc(100% - 32px), transparent 100%);
+}

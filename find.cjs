@@ -1,0 +1,1 @@
+const fs=require('fs');const txt=fs.readFileSync('C:/Users/Nfeni/.gemini/antigravity/brain/105da824-88f2-4cc3-aa2d-cbb14904651d/.system_generated/logs/overview.txt','utf8'); const m = txt.match(/fal-ai\/sam[^\"']*/g); if(m) console.log(Array.from(new Set(m)));
