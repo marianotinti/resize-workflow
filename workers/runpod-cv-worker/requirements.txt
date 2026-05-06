@@ -1,0 +1,11 @@
+runpod
+fastapi
+uvicorn
+httpx
+pillow
+numpy
+opencv-python-headless
+requests
+ultralytics
+transformers
+easyocr
