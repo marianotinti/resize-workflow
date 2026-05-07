@@ -3,6 +3,7 @@ import os
 import tempfile
 import urllib.error
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -476,6 +477,59 @@ class WorkerOperationTests(unittest.TestCase):
             self.assertTrue(result["outputs"]["cutout_url"].startswith("file://"))
             self.assertTrue(Path(result["outputs"]["mask_url"].removeprefix("file://")).exists())
             self.assertTrue(Path(result["outputs"]["cutout_url"].removeprefix("file://")).exists())
+
+    def test_segment_product_uploads_s3_outputs_with_presigned_put_urls(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "source.png"
+            create_source_image(source_path)
+            uploads = []
+
+            class FakeResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+                def read(self):
+                    return b""
+
+            def fake_urlopen(request, timeout=30):
+                uploads.append(
+                    {
+                        "url": request.full_url,
+                        "method": request.get_method(),
+                        "content_type": request.headers.get("Content-type"),
+                        "body_length": len(request.data or b""),
+                    }
+                )
+                return FakeResponse()
+
+            with patch.object(urllib.request, "urlopen", fake_urlopen):
+                result = handle_job(
+                    {
+                        "input": {
+                            "operation": "segment_product",
+                            "image_url": source_path.as_uri(),
+                            "job_id": "job-segment",
+                            "bbox": [10, 20, 30, 28],
+                            "output_prefix": "s3://resize-artifacts/jobs/job-segment",
+                            "presigned_outputs": {
+                                "segment_product/job-segment-mask.png": "https://signed.example/mask",
+                                "segment_product/job-segment-cutout.png": "https://signed.example/cutout",
+                            },
+                        }
+                    },
+                    runtime=FakeCvRuntime(),
+                )
+
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["outputs"]["mask_url"], "s3://resize-artifacts/jobs/job-segment/segment_product/job-segment-mask.png")
+            self.assertEqual(result["outputs"]["cutout_url"], "s3://resize-artifacts/jobs/job-segment/segment_product/job-segment-cutout.png")
+            self.assertEqual(result["outputs"]["mask_presigned_url"], "https://signed.example/mask")
+            self.assertEqual(result["outputs"]["cutout_presigned_url"], "https://signed.example/cutout")
+            self.assertEqual([upload["method"] for upload in uploads], ["PUT", "PUT"])
+            self.assertEqual(all(upload["body_length"] > 0 for upload in uploads), True)
 
     def test_extract_assets_with_injected_runtime_writes_manifest(self):
         with tempfile.TemporaryDirectory() as temp_dir:

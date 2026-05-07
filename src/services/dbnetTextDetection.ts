@@ -22,6 +22,11 @@
 
 import type { RawImage as RawImageType } from '@huggingface/transformers';
 
+interface TransformerModelOptions {
+  device?: 'webgpu' | 'wasm';
+  dtype?: 'q8';
+}
+
 // Lazy singleton — load only when first text-mode detection requests it.
 let pipelinePromise: Promise<TextDetectorRuntime | null> | null = null;
 
@@ -48,7 +53,7 @@ const buildRuntime = async (): Promise<TextDetectorRuntime | null> => {
     const model = await tf.AutoModel.from_pretrained(MODEL_ID, {
       device: 'webgpu',
       dtype: 'q8',
-    } as any).catch(async () => {
+    } satisfies TransformerModelOptions).catch(async () => {
       console.warn('[dbnet] WebGPU init failed, retrying with WASM backend');
       return tf.AutoModel.from_pretrained(MODEL_ID);
     });

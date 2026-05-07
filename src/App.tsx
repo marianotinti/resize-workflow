@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Image as ImageIcon, Download, Loader2, AlertCircle, Layers, X, ChevronRight, ChevronLeft, ChevronDown, Maximize2, Eye, EyeOff, CornerDownLeft, Home, Check, Pen, Eraser, Brush, Trash, ArrowRight, MousePointer2 } from 'lucide-react';
+import { Image as ImageIcon, Download, Loader2, AlertCircle, Layers, X, ChevronRight, ChevronLeft, ChevronDown, Maximize2, Eye, EyeOff, Home, Check, Pen, Eraser, Trash, ArrowRight } from 'lucide-react';
 import { CANVAS_RESIZE_FORMATS, getFormatById } from './constants/canvasResizeFormats';
 import {
   generateCanvasResizeGemini,
@@ -7,14 +7,50 @@ import {
   inpaintCanvasWithGemini,
   analyzeQAWithGemini
 } from './services/geminiService';
+import { generateCanvasResizeFal } from './services/falImageService';
+import {
+  getGeminiGenerationTimeoutMs,
+  runWithTimeout,
+  shouldUseFalAsPrimaryProvider,
+} from './services/falImageService';
 import { segmentFromUserBoxes } from './services/segmentationService';
 import type { SegmentationResult, UserBoundingBox } from './types/layers';
 import LayersEditor from './components/LayersEditor';
 import BoundingBoxAnnotator from './components/BoundingBoxAnnotator';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
+import { getProviderUnavailableMessage, getRuntimeConfig } from './config/runtimeConfig';
+import { chooseGenerationPlan } from './features/ad-resize/domain/generationPlan';
+import {
+  createOutputMetadata,
+  evaluateDeterministicQuality,
+  type OutputMetadata,
+} from './features/ad-resize/domain/outputQuality';
+import {
+  fileToBase64Payload,
+  generateComposerJobViaBackend,
+  generateCreativeViaBackend,
+  type GenerateCreativeResponse,
+} from './features/ad-resize/services/generationApiClient';
 
-const API_KEY = "AIzaSyDtCxNsn-I1jOyNVxlkNM5WfnCc8jCDlPM";
+const runtimeConfig = getRuntimeConfig();
+const GOOGLE_API_KEY = runtimeConfig.googleApiKey;
+
+const getErrorMessage = (error: unknown): string => {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'object' && error !== null && 'message' in error) {
+    return String((error as { message?: unknown }).message || 'Error desconocido');
+  }
+  return 'Error desconocido';
+};
+
+const getImageSize = (imageDataUrl: string): Promise<{ width: number; height: number }> =>
+  new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
+    image.onerror = () => reject(new Error('No se pudo leer el tamaño del output generado.'));
+    image.src = imageDataUrl;
+  });
 
 interface GenerationResult {
   id: string;
@@ -26,6 +62,7 @@ interface GenerationResult {
   isGenerating?: boolean;
   qaStatus?: 'pending' | 'passed' | 'failed';
   qaFeedback?: string;
+  metadata?: OutputMetadata;
   error?: string;
 }
 
@@ -67,7 +104,6 @@ function App() {
   const [brushSize, setBrushSize] = useState(4);
   const [currentStroke, setCurrentStroke] = useState<{x: number, y: number}[]>([]);
   const [annotations, setAnnotations] = useState<Record<string, Annotation[]>>({});
-  const [showNotification, setShowNotification] = useState<{message: string, type: 'success' | 'process'} | null>(null);
   const [draftAnnotation, setDraftAnnotation] = useState<Annotation | null>(null);
   const [draftText, setDraftText] = useState("");
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -93,7 +129,7 @@ function App() {
   }, [compareResult, isDrawingMode]);
   const [individualPrompts, setIndividualPrompts] = useState<Record<string, string>>({});
   const [fullscreenSource, setFullscreenSource] = useState<string | null>(null);
-  const [activeCategory, setActiveCategory] = useState<string>('Google');
+  const [activeCategory, setActiveCategory] = useState<string>(CANVAS_RESIZE_FORMATS[0]?.platform || '');
   
   // Batch Operations & Modding
   const [selectedVariantIds, setSelectedVariantIds] = useState<Set<string>>(new Set());
@@ -110,6 +146,7 @@ function App() {
   const [layersTargetResultId, setLayersTargetResultId] = useState<string | null>(null);
   const [segmentingId, setSegmentingId] = useState<string | null>(null);
   const [segmentingError, setSegmentingError] = useState<string | null>(null);
+  const [composerBoxes, setComposerBoxes] = useState<UserBoundingBox[]>([]);
 
   const handleLayersCommit = (newImageDataUrl: string) => {
     if (!layersTargetResultId) return;
@@ -137,6 +174,12 @@ function App() {
   const handleAnnotatorSubmit = async (boxes: UserBoundingBox[]) => {
     if (!annotatorTarget || boxes.length === 0) return;
     const { resultId, imageDataUrl } = annotatorTarget;
+    if (resultId === '__composer_source__') {
+      setComposerBoxes(boxes);
+      setAnnotatorTarget(null);
+      setSegmentingError(null);
+      return;
+    }
     setAnnotatorTarget(null);
     setSegmentingId(resultId);
     setSegmentingError(null);
@@ -148,9 +191,9 @@ function App() {
         setLayersTarget(seg);
         setLayersTargetResultId(resultId);
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       console.error('Segmentation failed:', e);
-      setSegmentingError(e?.message || 'Error desconocido al segmentar.');
+      setSegmentingError(getErrorMessage(e));
     } finally {
       setSegmentingId(null);
     }
@@ -215,9 +258,18 @@ function App() {
   };
 
   const handleGenerateBatch = async () => {
-    if (!API_KEY) { setError('Internal API Key is missing.'); return; }
+    if (!GOOGLE_API_KEY && !runtimeConfig.generationApiBaseUrl) { setError(getProviderUnavailableMessage(runtimeConfig)); return; }
     if (sourceImages.length === 0) { setError('Please upload at least one source image.'); return; }
     if (selectedFormatIds.length === 0) { setError('Please select at least one format target.'); return; }
+    if (runtimeConfig.generationApiBaseUrl && composerBoxes.length === 0) {
+      const firstFile = sourceImages[0];
+      const previewUrl = sourcePreviews[firstFile.name];
+      if (previewUrl) {
+        setAnnotatorTarget({ resultId: '__composer_source__', imageDataUrl: previewUrl });
+        setError('Marcá producto y logo para usar Agentic Resize Composer MVP, luego volvé a generar.');
+        return;
+      }
+    }
 
     const totalJobs = sourceImages.length * selectedFormatIds.length;
     setIsGenerating(true);
@@ -251,6 +303,51 @@ function App() {
     // Mount placeholders instantly
     setResults(initialPlaceholders);
 
+    if (runtimeConfig.generationApiBaseUrl && composerBoxes.length > 0) {
+      try {
+        const file = sourceImages[0];
+        const payload = await fileToBase64Payload(file);
+        const sourceSize = await getImageSize(sourcePreviews[file.name]);
+        const formats = selectedFormatIds
+          .map((formatId) => getFormatById(formatId))
+          .filter((format): format is typeof CANVAS_RESIZE_FORMATS[0] => Boolean(format));
+        const composerResult = await generateComposerJobViaBackend(runtimeConfig.generationApiBaseUrl, {
+          sourceImageBase64: payload.base64,
+          sourceMimeType: payload.mimeType,
+          originalName: file.name,
+          formats,
+          assistedBoxes: composerBoxes,
+          sourceSize,
+        });
+
+        setResults((current) =>
+          current.map((item) => {
+            const output = composerResult.outputs.find((candidate) => candidate.formatId === item.formatId);
+            if (!output) {
+              return { ...item, isGenerating: false, error: 'Composer no devolvió output para este formato.' };
+            }
+            return {
+              ...item,
+              historyBase64: [output.finalImage],
+              activeVersionIndex: 0,
+              isGenerating: false,
+              qaStatus: output.status,
+              qaFeedback: output.falRequestIds.length > 0
+                ? `Composer traceability: ${output.falRequestIds.join(', ')}`
+                : 'Composer completed without fal traceability.',
+            };
+          }),
+        );
+        setProgress({ current: totalJobs, total: totalJobs });
+      } catch (composerError) {
+        setError(getErrorMessage(composerError));
+        setResults((current) => current.map((item) => ({ ...item, isGenerating: false, error: getErrorMessage(composerError) })));
+      } finally {
+        setIsGenerating(false);
+      }
+      return;
+    }
+
     const CONCURRENCY_LIMIT = 3;
     let jobIndex = 0;
 
@@ -262,22 +359,64 @@ function App() {
       
       try {
         console.log(`Worker processing ${file.name} to ${format.label}...`);
-        
-        const result = await generateCanvasResizeGemini(
-          file, 
-          format, 
-          API_KEY,
-          ""
-        );
+        const generationPlan = chooseGenerationPlan(format);
+        let result: GenerateCreativeResponse;
+
+        if (runtimeConfig.generationApiBaseUrl) {
+          const payload = await fileToBase64Payload(file);
+          result = await generateCreativeViaBackend(runtimeConfig.generationApiBaseUrl, {
+            sourceImageBase64: payload.base64,
+            sourceMimeType: payload.mimeType,
+            originalName: file.name,
+            format,
+            plan: generationPlan,
+          });
+        } else if (shouldUseFalAsPrimaryProvider(generationPlan.provider)) {
+          result = await generateCanvasResizeFal(file, format, '');
+        } else if (GOOGLE_API_KEY) {
+          try {
+            result = await runWithTimeout(
+              generateCanvasResizeGemini(
+                file,
+                format,
+                GOOGLE_API_KEY,
+                '',
+              ),
+              getGeminiGenerationTimeoutMs(),
+              `Gemini workflow for ${format.label}`,
+            );
+          } catch (geminiError) {
+            console.warn(`Gemini failed for ${format.label}; trying fal.ai fallback.`, geminiError);
+            result = await generateCanvasResizeFal(file, format, '');
+          }
+        } else {
+          throw new Error(getProviderUnavailableMessage(runtimeConfig));
+        }
 
         let qaStatus: 'passed' | 'failed' | undefined = undefined;
         let qaFeedback: string | undefined = undefined;
 
-        if (isQAEnabled) {
-             const qaRes = await analyzeQAWithGemini(file, result.finalImage, API_KEY);
+        if (isQAEnabled && GOOGLE_API_KEY) {
+             const qaRes = await analyzeQAWithGemini(file, result.finalImage, GOOGLE_API_KEY);
              qaStatus = qaRes.status;
              qaFeedback = qaRes.feedback;
         }
+
+        const actualSize = await getImageSize(result.finalImage);
+        const qualityReport = evaluateDeterministicQuality({
+          format,
+          actualSize,
+          aiQaStatus: qaStatus,
+          retryCount: 0,
+        });
+        const metadata = result.metadata || createOutputMetadata({
+          originalName: file.name,
+          format,
+          provider: generationPlan.provider,
+          strategy: generationPlan.strategy,
+          masterSize: generationPlan.masterSize,
+          qualityReport,
+        });
 
         setResults(current => current.map(item => 
           item.id === targetId ? { 
@@ -285,13 +424,14 @@ function App() {
             historyBase64: [result.finalImage], 
             activeVersionIndex: 0, 
             isGenerating: false,
+            metadata,
             qaStatus,
             qaFeedback 
           } : item
         ));
-      } catch (err: any) {
+      } catch (err: unknown) {
         console.error(`Error processing ${file.name} ${format.label}:`, err);
-        const errorMessage = err?.error?.message || err?.message || 'Error Desconocido';
+        const errorMessage = getErrorMessage(err);
         setResults(current => current.map(item => 
           item.id === targetId ? { ...item, isGenerating: false, error: errorMessage } : item
         ));
@@ -311,8 +451,8 @@ function App() {
       // Esperar a que terminen todos los hilos
       await Promise.all(workers);
 
-    } catch (err: any) {
-      setError(err.message || 'An unexpected error occurred during batch generation.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err));
     } finally {
       setIsGenerating(false);
     }
@@ -320,7 +460,7 @@ function App() {
 
   // Pipeline A: Autocorrection Autonomous (Nano Banana) - Ignora dibujos, compara capa pura vs destino
   const handleAutoCorrect = async (res: GenerationResult) => {
-    if (!API_KEY) return;
+    if (!GOOGLE_API_KEY) { setError(getProviderUnavailableMessage(runtimeConfig)); return; }
     const format = getFormatById(res.formatId);
     if (!format) return;
     
@@ -339,17 +479,33 @@ function App() {
           file, 
           res.historyBase64[res.activeVersionIndex], 
           format, 
-          API_KEY, 
+          GOOGLE_API_KEY, 
           "" 
       );
       
-      let qaStatus = res.qaStatus;
+      let qaStatus: 'passed' | 'failed' | undefined = res.qaStatus === 'pending' ? undefined : res.qaStatus;
       let qaFeedback = res.qaFeedback;
       if (isQAEnabled) {
-          const qaRes = await analyzeQAWithGemini(file, newResult.finalImage, API_KEY);
+          const qaRes = await analyzeQAWithGemini(file, newResult.finalImage, GOOGLE_API_KEY);
           qaStatus = qaRes.status;
           qaFeedback = qaRes.feedback;
       }
+      const generationPlan = chooseGenerationPlan(format);
+      const actualSize = await getImageSize(newResult.finalImage);
+      const qualityReport = evaluateDeterministicQuality({
+          format,
+          actualSize,
+          aiQaStatus: qaStatus,
+          retryCount: (res.metadata?.retryCount || 0) + 1,
+      });
+      const metadata = createOutputMetadata({
+          originalName: file.name,
+          format,
+          provider: generationPlan.provider,
+          strategy: generationPlan.retryStrategies[0] || generationPlan.strategy,
+          masterSize: generationPlan.masterSize,
+          qualityReport,
+      });
 
       setResults(prev => prev.map(item => {
          if(item.id === res.id) {
@@ -358,6 +514,7 @@ function App() {
                ...item,
                historyBase64: newHistory,
                activeVersionIndex: newHistory.length - 1,
+               metadata,
                qaStatus: qaStatus,
                qaFeedback: qaFeedback
             };
@@ -370,12 +527,13 @@ function App() {
             ...prev, 
             historyBase64: [...prev.historyBase64, newResult.finalImage], 
             activeVersionIndex: prev.historyBase64.length,
+            metadata,
             qaStatus: qaStatus,
             qaFeedback: qaFeedback
          } : null);
       }
-    } catch (err: any) {
-       setError(`Error en Auto-Corrección: ${err.message}`);
+    } catch (err: unknown) {
+       setError(`Error en Auto-Corrección: ${getErrorMessage(err)}`);
     } finally {
        setResults(current => current.map(item => item.id === res.id ? { ...item, isGenerating: false } : item));
     }
@@ -383,7 +541,7 @@ function App() {
 
   // Pipeline B: Inpainting Manual (Gemini) - Usa Canvas Vectroes + Text Prompts
   const handleInpainting = async (res: GenerationResult) => {
-    if (!API_KEY) return;
+    if (!GOOGLE_API_KEY) { setError(getProviderUnavailableMessage(runtimeConfig)); return; }
     const format = getFormatById(res.formatId);
     if (!format) return;
     
@@ -478,17 +636,33 @@ function App() {
       const newResult = await inpaintCanvasWithGemini(
           sourceImageToEdit, 
           format, 
-          API_KEY, 
+          GOOGLE_API_KEY, 
           fullPrompt
       );
       
-      let qaStatus = res.qaStatus;
+      let qaStatus: 'passed' | 'failed' | undefined = res.qaStatus === 'pending' ? undefined : res.qaStatus;
       let qaFeedback = res.qaFeedback;
       if (isQAEnabled) {
-          const qaRes = await analyzeQAWithGemini(file, newResult.finalImage, API_KEY);
+          const qaRes = await analyzeQAWithGemini(file, newResult.finalImage, GOOGLE_API_KEY);
           qaStatus = qaRes.status;
           qaFeedback = qaRes.feedback;
       }
+      const generationPlan = chooseGenerationPlan(format);
+      const actualSize = await getImageSize(newResult.finalImage);
+      const qualityReport = evaluateDeterministicQuality({
+          format,
+          actualSize,
+          aiQaStatus: qaStatus,
+          retryCount: (res.metadata?.retryCount || 0) + 1,
+      });
+      const metadata = createOutputMetadata({
+          originalName: file.name,
+          format,
+          provider: generationPlan.provider,
+          strategy: generationPlan.retryStrategies[0] || generationPlan.strategy,
+          masterSize: generationPlan.masterSize,
+          qualityReport,
+      });
       
       setResults(prev => prev.map(item => {
          if(item.id === res.id) {
@@ -497,6 +671,7 @@ function App() {
                ...item,
                historyBase64: newHistory,
                activeVersionIndex: newHistory.length - 1,
+               metadata,
                qaStatus: qaStatus,
                qaFeedback: qaFeedback
             };
@@ -513,12 +688,13 @@ function App() {
             ...prev, 
             historyBase64: [...prev.historyBase64, newResult.finalImage], 
             activeVersionIndex: prev.historyBase64.length,
+            metadata,
             qaStatus: qaStatus,
             qaFeedback: qaFeedback
          } : null);
       }
-    } catch (err: any) {
-       setError(`Error en Inpainting Manual: ${err.message}`);
+    } catch (err: unknown) {
+       setError(`Error en Inpainting Manual: ${getErrorMessage(err)}`);
     } finally {
        setResults(current => current.map(item => item.id === res.id ? { ...item, isGenerating: false } : item));
     }
@@ -534,6 +710,9 @@ function App() {
       const safeName = res.originalName.replace(/\.[^/.]+$/, "");
       const fileName = `${safeName}_${format?.label.replace(/[:\s]/g, '_')}_v${res.activeVersionIndex + 1}.png`;
       zip.file(fileName, base64Data, { base64: true });
+      if (res.metadata) {
+        zip.file(fileName.replace(/\.png$/, '.metadata.json'), JSON.stringify(res.metadata, null, 2));
+      }
     });
 
     try {
@@ -567,6 +746,9 @@ function App() {
       const safeName = (customGroupNames[groupName] || res.originalName).replace(/\.[^/.]+$/, "");
       const fileName = `${safeName}_${format?.label.replace(/[:\s]/g, '_')}.png`;
       zip.file(fileName, base64Data, { base64: true });
+      if (res.metadata) {
+        zip.file(fileName.replace(/\.png$/, '.metadata.json'), JSON.stringify(res.metadata, null, 2));
+      }
     });
     const content = await zip.generateAsync({ type: 'blob' });
     saveAs(content, `${customGroupNames[groupName] || groupName}.zip`);
@@ -588,7 +770,11 @@ function App() {
               const [min, max] = [Math.min(start, end), Math.max(start, end)];
               const isChecking = !next.has(id);
               for (let i = min; i <= max; i++) {
-                 isChecking ? next.add(allIds[i]) : next.delete(allIds[i]);
+                 if (isChecking) {
+                    next.add(allIds[i]);
+                 } else {
+                    next.delete(allIds[i]);
+                 }
               }
            }
         } else if (isCtrl || isCheckboxClick) {
@@ -622,6 +808,9 @@ function App() {
            const safeName = (customGroupNames[res.originalName] || res.originalName).replace(/\.[^/.]+$/, "");
            const fileName = `${safeName}_${format?.label.replace(/[:\s]/g, '_')}_v${res.activeVersionIndex + 1}.png`;
            zip.file(fileName, base64Data, { base64: true });
+           if (res.metadata) {
+              zip.file(fileName.replace(/\.png$/, '.metadata.json'), JSON.stringify(res.metadata, null, 2));
+           }
         });
         const content = await zip.generateAsync({ type: 'blob' });
         saveAs(content, `Seleccion_Auteur.zip`);
@@ -651,6 +840,11 @@ function App() {
         case '4:5': return 'aspect-[4/5] h-8';
         case '9:16': return 'aspect-[9/16] h-8';
         case '16:9': return 'aspect-[16/9] h-5';
+        case '21:9': return 'aspect-[21/9] h-4';
+        case '4:1': return 'aspect-[4/1] h-3';
+        case '8:1': return 'aspect-[8/1] h-2';
+        case '1:4': return 'aspect-[1/4] h-8';
+        case '1:8': return 'aspect-[1/8] h-8';
         default: return 'aspect-square h-6';
      }
   };
@@ -858,7 +1052,7 @@ function App() {
                </div>
             </div>
                    <div className="flex flex-col gap-6 lg:overflow-y-auto custom-scrollbar lg:flex-1 pr-6 pb-2">
-               {['Google', 'Meta', 'TikTok'].map(platform => {
+               {[...new Set(CANVAS_RESIZE_FORMATS.map((format) => format.platform))].map(platform => {
                   const platformFormats = CANVAS_RESIZE_FORMATS.filter(f => f.platform === platform);
                   
                   const selectedInThisGroup = platformFormats.filter(f => selectedFormatIds.includes(f.id)).length;

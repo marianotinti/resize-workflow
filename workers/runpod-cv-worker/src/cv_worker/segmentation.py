@@ -39,6 +39,8 @@ def run_segment_product(payload: Mapping[str, Any], runtime: Any) -> dict[str, A
         "outputs": {
             "mask_url": mask_target.url,
             "cutout_url": cutout_target.url,
+            **({"mask_presigned_url": mask_target.upload_url} if mask_target.upload_url else {}),
+            **({"cutout_presigned_url": cutout_target.upload_url} if cutout_target.upload_url else {}),
         },
     }
 

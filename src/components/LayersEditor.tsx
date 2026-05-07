@@ -215,7 +215,10 @@ async function composeFinal(
 function useHtmlImage(src: string | undefined | null): HTMLImageElement | null {
   const [img, setImg] = useState<HTMLImageElement | null>(null);
   useEffect(() => {
-    if (!src) { setImg(null); return; }
+    if (!src) {
+      queueMicrotask(() => setImg(null));
+      return;
+    }
     const i = new Image();
     i.crossOrigin = 'anonymous';
     i.onload = () => setImg(i);
@@ -341,9 +344,9 @@ const LayersEditor: React.FC<LayersEditorProps> = ({ segmentation, onClose, onCo
 
       setPreviewDataUrl(composite);
       setFinalizePhase('preview');
-    } catch (e: any) {
+    } catch (e: unknown) {
       console.error('[finalize] failed:', e);
-      setFinalizeError(e?.message || 'Error generando la versión final.');
+      setFinalizeError(e instanceof Error ? e.message : 'Error generando la versión final.');
       setFinalizePhase('idle');
     }
   };

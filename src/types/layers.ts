@@ -20,6 +20,8 @@ export interface UserBoundingBox {
 export interface SegmentedLayer {
   id: string;
   label: string;
+  role?: 'product' | 'logo' | 'text' | 'background' | 'unknown';
+  preservation?: 'cutout' | 'raster' | 'ocrFallback' | 'inpaint';
   // Cropped layer as transparent PNG (data URL), already trimmed to its bbox.
   imageDataUrl: string;
   // Position of the layer's top-left in the original image coordinate space.

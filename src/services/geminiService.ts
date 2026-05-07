@@ -1,5 +1,31 @@
 import { GoogleGenAI } from '@google/genai';
 import { type CanvasResizeFormat, buildCanvasResizePrompt } from '../constants/canvasResizeFormats';
+import { renderFinalOutputFromMaster } from '../features/ad-resize/domain/deterministicRenderer';
+import { chooseGenerationPlan } from '../features/ad-resize/domain/generationPlan';
+import { getGeminiGenerationTimeoutMs, runWithTimeout } from './falImageService';
+
+type GeminiPart = { text: string } | { inlineData: { data: string; mimeType: string } };
+type GeminiRequest = Parameters<GoogleGenAI['models']['generateContent']>[0];
+interface GeminiErrorShape {
+    status?: string;
+    code?: number;
+    error?: {
+        status?: string;
+        code?: number;
+        message?: string;
+    };
+    message?: string;
+}
+
+const toGeminiError = (error: unknown): GeminiErrorShape => (
+    typeof error === 'object' && error !== null ? error as GeminiErrorShape : {}
+);
+
+const getErrorMessage = (error: unknown): string => {
+    if (error instanceof Error) return error.message;
+    const geminiError = toGeminiError(error);
+    return geminiError.error?.message || geminiError.message || 'Unknown error';
+};
 
 const compressFileForAPI = async (file: File, maxDim = 1536): Promise<File> => {
     return new Promise((resolve) => {
@@ -25,22 +51,12 @@ const compressFileForAPI = async (file: File, maxDim = 1536): Promise<File> => {
     });
 };
 
-const normalizeImageDimensions = (base64: string, apiAspectRatio: '1:1' | '4:5' | '9:16' | '16:9'): Promise<string> => {
+const normalizeImageDimensions = (base64: string, format: CanvasResizeFormat): Promise<string> => {
     return new Promise((resolve) => {
         const img = new Image();
         img.onload = () => {
-            let targetW = 1080;
-            let targetH = 1080;
-            if (apiAspectRatio === '9:16') {
-                targetW = 1080;
-                targetH = 1920;
-            } else if (apiAspectRatio === '16:9') {
-                targetW = 1920;
-                targetH = 1080;
-            } else if (apiAspectRatio === '4:5') {
-                targetW = 1080;
-                targetH = 1350;
-            }
+            const targetW = format.width;
+            const targetH = format.height;
             
             const canvas = document.createElement('canvas');
             canvas.width = targetW;
@@ -52,7 +68,22 @@ const normalizeImageDimensions = (base64: string, apiAspectRatio: '1:1' | '4:5' 
             ctx.imageSmoothingEnabled = true;
             ctx.imageSmoothingQuality = 'high';
             
-            ctx.drawImage(img, 0, 0, targetW, targetH);
+            const sourceRatio = img.width / img.height;
+            const targetRatio = targetW / targetH;
+            let sourceX = 0;
+            let sourceY = 0;
+            let sourceW = img.width;
+            let sourceH = img.height;
+
+            if (sourceRatio > targetRatio) {
+                sourceW = Math.round(img.height * targetRatio);
+                sourceX = Math.round((img.width - sourceW) / 2);
+            } else {
+                sourceH = Math.round(img.width / targetRatio);
+                sourceY = Math.round((img.height - sourceH) / 2);
+            }
+
+            ctx.drawImage(img, sourceX, sourceY, sourceW, sourceH, 0, 0, targetW, targetH);
             resolve(canvas.toDataURL('image/png')); // Output lossless PNG to preserve maximum fidelity
         };
         img.onerror = () => resolve(`data:image/png;base64,${base64}`);
@@ -65,14 +96,15 @@ const normalizeImageDimensions = (base64: string, apiAspectRatio: '1:1' | '4:5' 
  * Handles 500 (Internal Server Error) and 429 (Rate Limit) from Google API
  */
 async function withRetry<T>(fn: () => Promise<T>, maxRetries = 3, initialDelay = 1000): Promise<T> {
-    let lastError: any;
+    let lastError: unknown;
     for (let i = 0; i <= maxRetries; i++) {
         try {
             return await fn();
-        } catch (error: any) {
+        } catch (error: unknown) {
             lastError = error;
-            const status = error?.status || error?.error?.status || "";
-            const code = error?.code || error?.error?.code || 0;
+            const geminiError = toGeminiError(error);
+            const status = geminiError.status || geminiError.error?.status || "";
+            const code = geminiError.code || geminiError.error?.code || 0;
             
             // Retry only on 500 (Internal) or 429 (Rate Limit)
             const isRetriable = code === 500 || code === 429 || status === "INTERNAL" || status === "RESOURCE_EXHAUSTED";
@@ -97,6 +129,7 @@ export const generateCanvasResizeGemini = async (
 ): Promise<{ finalImage: string }> => {
     try {
         console.log(`🧠 Canvas Resize (Gemini Direct SDK): Generating ${format.label} (${format.aspectRatio})`);
+        const generationPlan = chooseGenerationPlan(format);
         
         // Initialize SDK
         const ai = new GoogleGenAI({ apiKey });
@@ -107,14 +140,17 @@ export const generateCanvasResizeGemini = async (
             new Uint8Array(arrayBuffer).reduce((data, byte) => data + String.fromCharCode(byte), '')
         );
         const mimeType = compressed.type || 'image/jpeg';
-        let enhancedPrompt = buildCanvasResizePrompt(format, userFeedback);
-        const parts: any[] = [
+        const enhancedPrompt = buildCanvasResizePrompt(format, [
+            `Generation plan: provider=${generationPlan.provider}, strategy=${generationPlan.strategy}, master=${generationPlan.masterSize.width}x${generationPlan.masterSize.height}, final=${generationPlan.finalSize.width}x${generationPlan.finalSize.height}.`,
+            userFeedback || '',
+        ].filter(Boolean).join('\n'));
+        const parts: GeminiPart[] = [
             { text: enhancedPrompt },
             { text: 'Source Image:' },
             { inlineData: { data: base64, mimeType } }
         ];
 
-        const response = await withRetry(() => ai.models.generateContent({
+        const request = {
             model: 'gemini-3.1-flash-image-preview',
             contents: [{
                 role: 'user',
@@ -123,15 +159,20 @@ export const generateCanvasResizeGemini = async (
             config: {
                 responseModalities: ['IMAGE'],
                 imageConfig: {
-                    aspectRatio: format.aspectRatio,
+                    aspectRatio: generationPlan.providerAspectRatio,
                     imageSize: '2K',
                 },
                 thinkingConfig: {
                     thinkingLevel: 'HIGH',
                     includeThoughts: false,
                 },
-            } as any
-        }));
+            },
+        } as unknown as GeminiRequest;
+        const response = await runWithTimeout(
+            withRetry(() => ai.models.generateContent(request)),
+            getGeminiGenerationTimeoutMs(),
+            `Gemini generation for ${format.label}`,
+        );
 
         // 5. Extract final image
         const candidate = response?.candidates?.[0];
@@ -150,11 +191,12 @@ export const generateCanvasResizeGemini = async (
             throw new Error(`No final image in response for ${format.label}`);
         }
 
-        const finalImage = await normalizeImageDimensions(finalBase64, format.apiAspectRatio);
+        const finalImage = await renderFinalOutputFromMaster(finalBase64, generationPlan)
+            .catch(() => normalizeImageDimensions(finalBase64, format));
         return { finalImage };
-    } catch (error: any) {
+    } catch (error: unknown) {
         console.error(`❌ Canvas Resize error for ${format.label}:`, error);
-        throw new Error(`Error resizing to ${format.label}: ${error.message}`);
+        throw new Error(`Error resizing to ${format.label}: ${getErrorMessage(error)}`);
     }
 };
 
@@ -190,7 +232,7 @@ Strict Rules:
 
 Output the final ad creative in identical resolution.`;
 
-        const response = await withRetry(() => ai.models.generateContent({
+        const request = {
             model: 'gemini-3.1-flash-image-preview',
             contents: [{
                 role: 'user',
@@ -203,15 +245,16 @@ Output the final ad creative in identical resolution.`;
             config: {
                 responseModalities: ['IMAGE'],
                 imageConfig: {
-                    aspectRatio: format.aspectRatio,
+                    aspectRatio: format.apiAspectRatio,
                     imageSize: '2K',
                 },
                 thinkingConfig: {
                     thinkingLevel: 'HIGH',
                     includeThoughts: false,
                 },
-            } as any
-        }));
+            },
+        } as unknown as GeminiRequest;
+        const response = await withRetry(() => ai.models.generateContent(request));
 
         const candidate = response?.candidates?.[0];
         if (!candidate?.content?.parts) throw new Error(`No image returned`);
@@ -225,11 +268,11 @@ Output the final ad creative in identical resolution.`;
 
         if (!finalBase64) throw new Error(`No final image in response`);
 
-        const finalImage = await normalizeImageDimensions(finalBase64, format.apiAspectRatio);
+        const finalImage = await normalizeImageDimensions(finalBase64, format);
         return { finalImage };
-    } catch (error: any) {
+    } catch (error: unknown) {
         console.error(`❌ Inpainting error:`, error);
-        throw new Error(`Error inpainting: ${error.message}`);
+        throw new Error(`Error inpainting: ${getErrorMessage(error)}`);
     }
 };
 
@@ -299,9 +342,9 @@ Devuelve SOLO un prompt de texto muy detallado que servirá para alimentar un mo
         console.log(`🍌 Pipeline Nano Banana Exitoso.`);
         return { finalImage: result.finalImage };
 
-    } catch (error: any) {
+    } catch (error: unknown) {
         console.error(`❌ Nano Banana Pipeline error for ${format.label}:`, error);
-        throw new Error(`Error en motor de corrección ${format.label}: ${error.message}`);
+        throw new Error(`Error en motor de corrección ${format.label}: ${getErrorMessage(error)}`);
     }
 };
 
@@ -346,7 +389,7 @@ Return your analysis strictly in JSON format matching exactly this interface:
 }
 Ensure the output is valid JSON without any markdown formatting wrappers.`;
 
-        const response = await withRetry(() => ai.models.generateContent({
+        const request = {
             model: 'gemini-3.1-pro-preview',
             contents: [{
                 role: 'user',
@@ -359,16 +402,16 @@ Ensure the output is valid JSON without any markdown formatting wrappers.`;
                 ],
             }],
             config: {
-                // @ts-ignore : SDK might complain about JSON mime type string but it's supported
                 responseMimeType: "application/json",
-            } as any
-        }));
+            },
+        } as unknown as GeminiRequest;
+        const response = await withRetry(() => ai.models.generateContent(request));
         
-        let jsonRes;
+        let jsonRes: { status?: string; feedback?: string | string[] };
         try {
             const rawText = response.text?.replace(/```json/g, '').replace(/```/g, '').trim() || '{}';
             jsonRes = JSON.parse(rawText);
-        } catch (e) {
+        } catch {
             console.error("❌ Fallo parseando QA JSON de Gemini", response.text);
             return { status: 'failed', feedback: 'Error leyendo el análisis de la IA.' };
         }
@@ -387,8 +430,8 @@ Ensure the output is valid JSON without any markdown formatting wrappers.`;
             feedback: cleanFeedback 
         };
 
-    } catch (error: any) {
+    } catch (error: unknown) {
         console.error(`❌ Error en QA Secuencial:`, error);
-        return { status: 'failed', feedback: 'Error ejecutando Supervisor QA: ' + error.message };
+        return { status: 'failed', feedback: 'Error ejecutando Supervisor QA: ' + getErrorMessage(error) };
     }
 };

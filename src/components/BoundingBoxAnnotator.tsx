@@ -20,17 +20,14 @@ interface BoundingBoxAnnotatorProps {
   onCancel: () => void;
 }
 
-const MIN_BOX_SIZE = 0.01; // 1% of image dimension
-
 const BoundingBoxAnnotator: React.FC<BoundingBoxAnnotatorProps> = ({ imageDataUrl, onSubmit, onCancel }) => {
   const [boxes, setBoxes] = useState<NormalizedBox[]>([]);
-  const [draftBox, setDraftBox] = useState<NormalizedBox | null>(null);
+  const [draftBox] = useState<NormalizedBox | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
   const [activeMode, setActiveMode] = useState<SegmentationMode>('shaped');
 
   const wrapperRef = useRef<HTMLDivElement>(null);
-  const drawStartRef = useRef<{ x: number; y: number } | null>(null);
   const currentPathRef = useRef<{ x: number; y: number }[]>([]);
   const draftPolygonRef = useRef<SVGPolygonElement>(null);
   const isDrawingPolyRef = useRef(false);

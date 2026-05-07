@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 from typing import Any, Mapping
 
 from cv_worker.contracts import (
@@ -84,6 +86,10 @@ def segment_product(payload: Mapping[str, Any], transport: Transport | None = No
     provider_result = call_configured_provider(SEGMENT_PRODUCT, payload, transport=transport)
     if provider_result is not None:
         return provider_result
+
+    presigned_outputs = payload.get("presigned_outputs")
+    if isinstance(presigned_outputs, Mapping):
+        os.environ["CV_PRESIGNED_OUTPUTS_JSON"] = json.dumps(dict(presigned_outputs))
 
     selected_runtime = runtime or (get_model_runtime() if local_models_enabled() else None)
     if selected_runtime is not None:

@@ -1,8 +1,9 @@
 import type { DetectedElement, SegmentationResult, SegmentedLayer, UserBoundingBox } from '../types/layers';
 import { inpaintHoles } from './inpaintingService';
 import { detectTextMask } from './dbnetTextDetection';
+import { buildAssetExtractionPlan } from '../features/ad-resize/domain/assetExtractionPlan';
 
-const FAL_BIREFNET_ENDPOINT = '/api/fal/fal-ai/birefnet/v1';
+export const FAL_BIREFNET_ENDPOINT = '/api/fal/fal-ai/birefnet/v1';
 
 // ---------------- Helpers ----------------
 
@@ -99,7 +100,7 @@ const computeLabBuffer = (imgData: ImageData): Float32Array => {
  * boundary band (α between ~6% and ~94%) — interior and exterior pixels
  * are left untouched.
  */
-const decontaminateBoundaryColors = (imgData: ImageData, windowRadius = 5) => {
+export const decontaminateBoundaryColors = (imgData: ImageData, windowRadius = 5) => {
   const w = imgData.width;
   const h = imgData.height;
   const data = imgData.data;
@@ -143,9 +144,9 @@ const decontaminateBoundaryColors = (imgData: ImageData, windowRadius = 5) => {
       // Clamping effective alpha to 0.2 prevents extreme color branching/blooming
       // while still removing the background tint from the edge.
       const effA = Math.max(0.2, a);
-      let fR = (orig[baseI] - oneMinusA * meanBgR) / effA;
-      let fG = (orig[baseI + 1] - oneMinusA * meanBgG) / effA;
-      let fB = (orig[baseI + 2] - oneMinusA * meanBgB) / effA;
+      const fR = (orig[baseI] - oneMinusA * meanBgR) / effA;
+      const fG = (orig[baseI + 1] - oneMinusA * meanBgG) / effA;
+      const fB = (orig[baseI + 2] - oneMinusA * meanBgB) / effA;
       
       data[baseI] = fR < 0 ? 0 : fR > 255 ? 255 : fR | 0;
       data[baseI + 1] = fG < 0 ? 0 : fG > 255 ? 255 : fG | 0;
@@ -180,7 +181,7 @@ const decontaminateBoundaryColors = (imgData: ImageData, windowRadius = 5) => {
  * Performance: O(iters × N_boundary × W²) + one O(N) LAB precompute.
  * ~150ms total at 2MP with W=4 and 2 iterations.
  */
-const refineMaskEdgeWithImage = (imgData: ImageData, windowRadius = 4, iterations = 1) => {
+export const refineMaskEdgeWithImage = (imgData: ImageData, windowRadius = 4, iterations = 1) => {
   const w = imgData.width;
   const h = imgData.height;
   const data = imgData.data;
@@ -421,7 +422,7 @@ const cleanIsolatedAlphaBlobs = (imgData: ImageData, minSize: number) => {
  * whose pixel count is at least 5% of the largest component's size.
  * Mutates the alpha channel of `imgData` in place.
  */
-const cleanBranchyMask = (imgData: ImageData) => {
+export const cleanBranchyMask = (imgData: ImageData) => {
   const w = imgData.width;
   const h = imgData.height;
   const data = imgData.data;
@@ -491,7 +492,7 @@ const cleanBranchyMask = (imgData: ImageData) => {
 
 // ---------------- SAM 3.1 inference (fal.ai) ----------------
 
-interface FalSamResponse {
+export interface FalSamResponse {
   image?: { url: string };
   masks: Array<{ url: string; width?: number; height?: number; content_type?: string }>;
   metadata?: Array<{ index: number; score?: number; box?: [number, number, number, number] }>;
@@ -972,7 +973,7 @@ async function extractTextsViaInpaintingDiff(
  * alpha mask. Used as a default and as a fallback whenever a model-based path
  * fails so the user never ends up with a missing layer.
  */
-function cutLayerRectangular(
+export function cutLayerRectangular(
   sourceImg: HTMLImageElement,
   bbox: [number, number, number, number],
 ): { dataUrl: string; x: number; y: number; width: number; height: number } {
@@ -1011,6 +1012,13 @@ export async function segmentFromUserBoxes(
     return { sourceImageDataUrl: imageDataUrl, sourceWidth, sourceHeight, layers: [] };
   }
 
+  const extractionPlan = buildAssetExtractionPlan(userBoxes);
+  console.log('[segmentation] Asset preservation plan:', extractionPlan.map((asset) => ({
+    label: asset.label,
+    role: asset.role,
+    preservation: asset.preservation,
+  })));
+
   // Batch all text-mode boxes through a single Bria Eraser call, then
   // diff-extract per box. Saves N-1 inpainting calls if there are N boxes.
   const textBoxes = userBoxes.filter((b) => b.mode === 'text');
@@ -1027,18 +1035,23 @@ export async function segmentFromUserBoxes(
   // Pre-allocate to preserve user-defined order in the layers panel.
   const layers: (SegmentedLayer | null)[] = new Array(userBoxes.length).fill(null);
 
-  const buildLayer = (cut: ExtractedRegion, ub: UserBoundingBox, idPrefix: string, idx: number): SegmentedLayer => ({
-    id: `${idPrefix}-${ub.id}`,
-    label: ub.label,
-    imageDataUrl: cut.dataUrl,
-    x: cut.x,
-    y: cut.y,
-    width: cut.width,
-    height: cut.height,
-    transform: { x: cut.x, y: cut.y, scaleX: 1, scaleY: 1, rotation: 0 },
-    zIndex: idx,
-    visible: true,
-  });
+  const buildLayer = (cut: ExtractedRegion, ub: UserBoundingBox, idPrefix: string, idx: number): SegmentedLayer => {
+    const plannedAsset = extractionPlan.find((asset) => asset.id === ub.id);
+    return {
+      id: `${idPrefix}-${ub.id}`,
+      label: ub.label,
+      role: plannedAsset?.role,
+      preservation: plannedAsset?.preservation,
+      imageDataUrl: cut.dataUrl,
+      x: cut.x,
+      y: cut.y,
+      width: cut.width,
+      height: cut.height,
+      transform: { x: cut.x, y: cut.y, scaleX: 1, scaleY: 1, rotation: 0 },
+      zIndex: idx,
+      visible: true,
+    };
+  };
 
   // Build per-box jobs without starting them, then run with bounded concurrency.
   const jobs = userBoxes.map((ub, idx) => async () => {
